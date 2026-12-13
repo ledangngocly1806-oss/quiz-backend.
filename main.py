@@ -1,10 +1,12 @@
 import io
+import asyncio
 import os
 import json
 import math
 import zipfile
 from pathlib import Path
 import pymupdf
+from PIL import Image, ImageOps
 from docx import Document
 from pptx import Presentation
 from dotenv import load_dotenv
@@ -231,6 +233,32 @@ def extract_pptx_chunks(pptx_bytes: bytes) -> list[str]:
     return split_text_chunks("\n\n".join(slide_parts))
 
 
+
+def normalize_image_to_jpeg(raw_bytes: bytes, max_dim: int = 2048) -> bytes | None:
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=85, optimize=True)
+            return out.getvalue()
+    except Exception:
+        return None
+
+
+def render_scanned_pdf_to_jpegs(pdf_bytes: bytes, max_pages: int = 20, dpi: int = 150) -> list[bytes]:
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    images: list[bytes] = []
+    for page_num in range(min(len(doc), max_pages)):
+        pix = doc[page_num].get_pixmap(dpi=dpi, alpha=False)
+        jpeg_bytes = normalize_image_to_jpeg(pix.tobytes("png"))
+        if jpeg_bytes:
+            images.append(jpeg_bytes)
+    return images
+
+
 def process_file_bytes(
     filename: str,
     raw_bytes: bytes,
@@ -246,7 +274,11 @@ def process_file_bytes(
         if extracted:
             text_chunks.extend(extracted)
         else:
-            media_items.append((types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf"), len(raw_bytes)))
+            scanned_jpegs = render_scanned_pdf_to_jpegs(raw_bytes, max_pages=20, dpi=150)
+            if not scanned_jpegs:
+                raise HTTPException(status_code=400, detail=f"Không thể đọc nội dung từ file PDF '{filename}'.")
+            for jb in scanned_jpegs:
+                media_items.append((types.Part.from_bytes(data=jb, mime_type="image/jpeg"), len(jb)))
     elif fname.endswith(".docx"):
         extracted = extract_docx_chunks(raw_bytes)
         if not extracted:
@@ -269,7 +301,13 @@ def process_file_bytes(
         ext = os.path.splitext(fname)[1]
         mime = IMAGE_MIME_MAP.get(ext) or content_type
         if mime and mime.startswith("image/"):
-            media_items.append((types.Part.from_bytes(data=raw_bytes, mime_type=mime), len(raw_bytes)))
+            clean_jpeg = normalize_image_to_jpeg(raw_bytes)
+            if not clean_jpeg:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Ảnh '{filename}' bị lỗi định dạng hoặc không đọc được. Vui lòng thử lưu lại dưới dạng JPG/PNG chuẩn.",
+                )
+            media_items.append((types.Part.from_bytes(data=clean_jpeg, mime_type="image/jpeg"), len(clean_jpeg)))
         else:
             raise HTTPException(
                 status_code=400,
@@ -343,6 +381,31 @@ def list_subjects():
             }
         )
     return {"subjects": result}
+
+
+
+async def call_gemini_with_retry(client, contents, max_retries: int = 3):
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            return client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=QUIZ_SCHEMA,
+                    temperature=0.4,
+                ),
+            )
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < max_retries - 1:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise last_err
 
 
 def parse_batch(raw_text: str) -> list[dict]:
@@ -448,17 +511,27 @@ async def generate_quiz(
                 )
                 contents = [*payload, prompt]
 
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    response_schema=QUIZ_SCHEMA,
-                    temperature=0.4,
-                ),
-            )
-            all_questions.extend(parse_batch(response.text or ""))
+            try:
+                response = await call_gemini_with_retry(client, contents)
+                all_questions.extend(parse_batch(response.text or ""))
+            except Exception as batch_err:
+                if kind == "media" and len(payload) > 1 and "Unable to process input image" in str(batch_err):
+                    per_img = max(1, math.ceil(target_count / len(payload)))
+                    for single_part in payload:
+                        if len(all_questions) >= num_questions:
+                            break
+                        try:
+                            single_prompt = (
+                                f"{subject_context}Hãy đọc kỹ nội dung trong hình ảnh đính kèm và tạo đúng "
+                                f"{min(per_img, num_questions - len(all_questions))} câu hỏi trắc nghiệm. "
+                                f"Chế độ độ khó ưu tiên: {difficulty_mode}."
+                            )
+                            res_single = await call_gemini_with_retry(client, [single_part, single_prompt])
+                            all_questions.extend(parse_batch(res_single.text or ""))
+                        except Exception:
+                            continue
+                else:
+                    raise
 
         if not all_questions:
             raise HTTPException(status_code=500, detail="AI không trả về câu hỏi hợp lệ từ tài liệu này.")
@@ -479,6 +552,11 @@ async def generate_quiz(
             raise HTTPException(
                 status_code=429,
                 detail="API Gemini miễn phí đang chạm giới hạn 15 lượt/phút. Bạn vui lòng đợi khoảng 1 phút rồi bấm Tạo đề lại nhé.",
+            )
+        if "503" in err_msg or "UNAVAILABLE" in err_msg:
+            raise HTTPException(
+                status_code=503,
+                detail="Máy chủ AI của Google đang quá tải tạm thời (503). Bạn vui lòng đợi 10–15 giây rồi bấm Tạo đề lại nhé.",
             )
         raise HTTPException(
             status_code=500,
