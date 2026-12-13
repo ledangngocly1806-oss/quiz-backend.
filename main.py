@@ -1,7 +1,12 @@
+import io
 import os
 import json
 import math
+import zipfile
+from pathlib import Path
 import pymupdf
+from docx import Document
+from pptx import Presentation
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +23,40 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+MAX_FILES = 50
+BASE_DIR = Path(__file__).resolve().parent
+LIBRARY_DIR = BASE_DIR / "library"
+
+SUBJECTS = [
+    {
+        "id": "thanh-toan-quoc-te",
+        "name": "Thanh toán quốc tế",
+        "description": "Hối phiếu, Séc, L/C, UCP 600, ISBP, nhờ thu, chuyển tiền",
+        "folder": "thanh-toan-quoc-te",
+    },
+    {
+        "id": "giao-nhan-van-tai-quoc-te",
+        "name": "Giao nhận vận tải quốc tế",
+        "description": "Incoterms, vận đơn (B/L, AWB), container, giao nhận, bảo hiểm",
+        "folder": "giao-nhan-van-tai-quoc-te",
+    },
+    {
+        "id": "kinh-doanh-quoc-te",
+        "name": "Kinh doanh quốc tế",
+        "description": "Thương mại quốc tế, FDI, chiến lược toàn cầu, tỷ giá, văn hóa",
+        "folder": "kinh-doanh-quoc-te",
+    },
+    {
+        "id": "khac",
+        "name": "Môn học khác",
+        "description": "Tự tải tài liệu hoặc dán văn bản cho bất kỳ môn học nào",
+        "folder": "",
+    },
+]
+
+SUBJECT_MAP = {s["id"]: s for s in SUBJECTS}
+SUPPORTED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".md", ".jpg", ".jpeg", ".png", ".webp"}
 
 QUIZ_SCHEMA = {
     "type": "OBJECT",
@@ -45,7 +84,7 @@ QUIZ_SCHEMA = {
 }
 
 SYSTEM_PROMPT = """
-Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu được cung cấp.
+Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu (văn bản, Word, PDF hoặc hình ảnh) được cung cấp.
 Quy tắc bắt buộc:
 1. Phân bổ độ khó: 30% Nhận biết (easy), 40% Thông hiểu (medium), 30% Vận dụng/Gài bẫy so sánh (hard).
 2. Đáp án nhiễu phải lấy từ chính các khái niệm dễ nhầm trong tài liệu (tráo đổi chủ thể, mốc thời gian, điều kiện luật), không viết đáp án sai ngớ ngẩn.
@@ -53,6 +92,82 @@ Quy tắc bắt buộc:
 4. Mỗi câu có phần giải thích (exp) ngắn gọn, bám sát tài liệu.
 5. Không bịa đặt kiến thức ngoài tài liệu được cung cấp.
 """.strip()
+
+IMAGE_MIME_MAP = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+
+
+def extract_zip_safe(zip_path: Path, dest_dir: Path):
+    if not zip_path.exists():
+        return
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            rel = Path(member.filename)
+            if "__MACOSX" in rel.parts or rel.name.startswith("."):
+                continue
+            # Prevent path traversal
+            clean_parts = [p for p in rel.parts if p not in ("", ".", "..")]
+            if not clean_parts:
+                continue
+            target = dest_dir.joinpath(*clean_parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src, open(target, "wb") as dst:
+                dst.write(src.read())
+
+
+_library_synced = False
+
+
+def sync_library_zips():
+    global _library_synced
+    if _library_synced:
+        return
+    _library_synced = True
+    root_zip = BASE_DIR / "library.zip"
+    if root_zip.exists():
+        # Check whether zip already starts with "library/"
+        with zipfile.ZipFile(root_zip, "r") as zf:
+            names = [n for n in zf.namelist() if not n.startswith("__MACOSX")]
+        has_library_prefix = any(n.startswith("library/") or n.startswith("library\\") for n in names)
+        extract_zip_safe(root_zip, BASE_DIR if has_library_prefix else LIBRARY_DIR)
+
+    if LIBRARY_DIR.exists():
+        for subj in SUBJECTS:
+            folder = subj.get("folder")
+            if not folder:
+                continue
+            subj_dir = LIBRARY_DIR / folder
+            if subj_dir.exists():
+                for zpath in sorted(subj_dir.glob("*.zip")):
+                    extract_zip_safe(zpath, subj_dir)
+
+
+def get_subject_library_files(folder_name: str) -> list[Path]:
+    if not folder_name:
+        return []
+    folder_path = LIBRARY_DIR / folder_name
+    if not folder_path.exists() or not folder_path.is_dir():
+        return []
+    files = [
+        p
+        for p in sorted(folder_path.iterdir())
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS and not p.name.startswith(".")
+    ]
+    return files[:MAX_FILES]
+
+
+def split_text_chunks(text: str, chunk_size: int = 12000) -> list[str]:
+    clean = text.strip()
+    if not clean:
+        return []
+    return [clean[i : i + chunk_size] for i in range(0, len(clean), chunk_size) if clean[i : i + chunk_size].strip()]
 
 
 def extract_pdf_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20) -> list[str]:
@@ -75,14 +190,157 @@ def extract_pdf_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20) -> list[str]
     return chunks
 
 
+def extract_docx_chunks(docx_bytes: bytes) -> list[str]:
+    doc = Document(io.BytesIO(docx_bytes))
+    parts = []
+    for p in doc.paragraphs:
+        t = p.text.strip()
+        if t:
+            parts.append(t)
+    for table in doc.tables:
+        for row in table.rows:
+            row_vals = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+            if row_vals:
+                parts.append(" | ".join(row_vals))
+    return split_text_chunks("\n".join(parts))
+
+
+
+def extract_pptx_chunks(pptx_bytes: bytes) -> list[str]:
+    prs = Presentation(io.BytesIO(pptx_bytes))
+    slide_parts = []
+    for idx, slide in enumerate(prs.slides, start=1):
+        lines = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                for p in shape.text_frame.paragraphs:
+                    t = p.text.strip()
+                    if t:
+                        lines.append(t)
+            if shape.has_table:
+                for row in shape.table.rows:
+                    row_vals = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                    if row_vals:
+                        lines.append(" | ".join(row_vals))
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                lines.append(f"[Ghi chú]: {notes}")
+        if lines:
+            slide_parts.append(f"[Slide {idx}]\n" + "\n".join(lines))
+    return split_text_chunks("\n\n".join(slide_parts))
+
+
+def process_file_bytes(
+    filename: str,
+    raw_bytes: bytes,
+    content_type: str | None,
+    text_chunks: list[str],
+    media_items: list[tuple[types.Part, int]],
+):
+    if not raw_bytes:
+        return
+    fname = (filename or "").lower()
+    if fname.endswith(".pdf"):
+        extracted = extract_pdf_chunks(raw_bytes, pages_per_chunk=20)
+        if extracted:
+            text_chunks.extend(extracted)
+        else:
+            media_items.append((types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf"), len(raw_bytes)))
+    elif fname.endswith(".docx"):
+        extracted = extract_docx_chunks(raw_bytes)
+        if not extracted:
+            raise HTTPException(status_code=400, detail=f"File Word '{filename}' không có nội dung chữ.")
+        text_chunks.extend(extracted)
+    elif fname.endswith(".pptx"):
+        extracted = extract_pptx_chunks(raw_bytes)
+        if not extracted:
+            raise HTTPException(status_code=400, detail=f"File PowerPoint '{filename}' không có nội dung chữ.")
+        text_chunks.extend(extracted)
+    elif fname.endswith(".ppt"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"File '{filename}' là định dạng .ppt cũ chưa hỗ trợ trực tiếp. Vui lòng mở bằng PowerPoint và chọn Save As -> .pptx hoặc .pdf.",
+        )
+    elif fname.endswith(".txt") or fname.endswith(".md"):
+        decoded = raw_bytes.decode("utf-8", errors="ignore")
+        text_chunks.extend(split_text_chunks(decoded))
+    else:
+        ext = os.path.splitext(fname)[1]
+        mime = IMAGE_MIME_MAP.get(ext) or content_type
+        if mime and mime.startswith("image/"):
+            media_items.append((types.Part.from_bytes(data=raw_bytes, mime_type=mime), len(raw_bytes)))
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Định dạng file '{filename}' chưa hỗ trợ. Chỉ nhận PDF, DOCX, PPTX, TXT, MD hoặc ảnh (JPG, PNG, WEBP).",
+            )
+
+
+def batch_media_items(
+    items: list[tuple[types.Part, int]],
+    max_items: int = 8,
+    max_bytes: int = 12 * 1024 * 1024,
+) -> list[list[types.Part]]:
+    batches: list[list[types.Part]] = []
+    current_batch: list[types.Part] = []
+    current_bytes = 0
+
+    for part, size in items:
+        if current_batch and (len(current_batch) >= max_items or current_bytes + size > max_bytes):
+            batches.append(current_batch)
+            current_batch = []
+            current_bytes = 0
+        current_batch.append(part)
+        current_bytes += size
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "Dang Ly Quiz API"}
+    return {"status": "ok", "service": "Dang Ly Quiz API", "max_files": MAX_FILES}
+
+
+@app.get("/api/subjects")
+def list_subjects():
+    sync_library_zips()
+    result = []
+    for subj in SUBJECTS:
+        lib_files = get_subject_library_files(subj["folder"])
+        result.append(
+            {
+                "id": subj["id"],
+                "name": subj["name"],
+                "description": subj["description"],
+                "folder": subj["folder"],
+                "file_count": len(lib_files),
+                "files": [p.name for p in lib_files],
+                "has_library": bool(subj["folder"]),
+            }
+        )
+    return {"subjects": result}
+
+
+def parse_batch(raw_text: str) -> list[dict]:
+    if not raw_text:
+        return []
+    data = json.loads(raw_text.strip())
+    out = []
+    for item in data.get("questions", []):
+        if len(item.get("opts", [])) == 4 and 0 <= int(item.get("ans", -1)) <= 3:
+            out.append(item)
+    return out
 
 
 @app.post("/api/generate-quiz")
 async def generate_quiz(
-    file: UploadFile = File(...),
+    files: list[UploadFile] = File(default=[]),
+    pasted_text: str = Form(""),
+    subject_id: str = Form(""),
+    source_mode: str = Form("upload"),
     num_questions: int = Form(20),
     difficulty_mode: str = Form("mixed"),
 ):
@@ -93,38 +351,82 @@ async def generate_quiz(
             detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
         )
 
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Hiện tại chỉ hỗ trợ file .pdf")
+    if len(files) > MAX_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Chỉ cho phép tải lên tối đa {MAX_FILES} file cùng lúc (bạn đang gửi {len(files)} file).",
+        )
+
+    subj_info = SUBJECT_MAP.get(subject_id)
+    subject_name = subj_info["name"] if subj_info else "Tổng hợp"
+    subject_context = f"Môn học: {subject_name}. " if subj_info else ""
+
+    text_chunks: list[str] = []
+    media_items: list[tuple[types.Part, int]] = []
 
     try:
-        pdf_bytes = await file.read()
-        chunks = extract_pdf_chunks(pdf_bytes, pages_per_chunk=20)
+        if source_mode in ("library", "both"):
+            sync_library_zips()
+            if not subj_info or not subj_info["folder"]:
+                if source_mode == "library":
+                    raise HTTPException(status_code=400, detail="Môn học này không có thư viện tài liệu sẵn. Vui lòng tự tải tài liệu lên.")
+            else:
+                lib_paths = get_subject_library_files(subj_info["folder"])
+                if not lib_paths and source_mode == "library":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Môn '{subject_name}' chưa có tài liệu sẵn trên server. Hãy chuyển sang 'Tự tải tài liệu lên' hoặc thêm file vào thư mục library/{subj_info['folder']} trên GitHub.",
+                    )
+                for p in lib_paths:
+                    process_file_bytes(p.name, p.read_bytes(), None, text_chunks, media_items)
 
-        if not chunks:
+        if source_mode in ("upload", "both"):
+            if pasted_text.strip():
+                text_chunks.extend(split_text_chunks(pasted_text))
+            for f in files:
+                raw_bytes = await f.read()
+                process_file_bytes(f.filename or "", raw_bytes, f.content_type, text_chunks, media_items)
+
+        media_batches = batch_media_items(media_items)
+        tasks: list[tuple[str, object]] = [("text", c) for c in text_chunks] + [("media", b) for b in media_batches]
+
+        if not tasks:
             raise HTTPException(
                 status_code=400,
-                detail="Không trích xuất được chữ từ PDF (có thể đây là file PDF dạng ảnh scan).",
+                detail="Vui lòng chọn môn có tài liệu sẵn, tải lên ít nhất 1 file (PDF, Word, TXT, Ảnh) hoặc dán văn bản.",
             )
 
-        client = genai.Client(api_key=api_key)
-        questions_per_chunk = max(1, math.ceil(num_questions / len(chunks)))
-        all_questions: list[dict] = []
+        if len(tasks) > num_questions:
+            sampled_indices = sorted({int(i * len(tasks) / num_questions) for i in range(num_questions)})
+            tasks = [tasks[i] for i in sampled_indices]
 
-        for idx, chunk_text in enumerate(chunks):
+        client = genai.Client(api_key=api_key)
+        all_questions: list[dict] = []
+        per_task = max(1, math.ceil(num_questions / len(tasks)))
+
+        for idx, (kind, payload) in enumerate(tasks):
             remaining = num_questions - len(all_questions)
             if remaining <= 0:
                 break
-            target_count = min(questions_per_chunk, remaining)
+            target_count = min(per_task, remaining)
 
-            user_prompt = (
-                f"Hãy tạo đúng {target_count} câu hỏi trắc nghiệm từ phần tài liệu #{idx + 1} dưới đây. "
-                f"Chế độ độ khó ưu tiên: {difficulty_mode}.\n\n"
-                f'TÀI LIỆU NGUỒN:\n"""\n{chunk_text}\n"""'
-            )
+            if kind == "text":
+                contents = (
+                    f"{subject_context}Hãy tạo đúng {target_count} câu hỏi trắc nghiệm từ phần tài liệu #{idx + 1} dưới đây. "
+                    f"Chế độ độ khó ưu tiên: {difficulty_mode}.\n\n"
+                    f'TÀI LIỆU NGUỒN:\n"""\n{payload}\n"""'
+                )
+            else:
+                prompt = (
+                    f"{subject_context}Hãy đọc kỹ toàn bộ nội dung trong các hình ảnh/tài liệu đính kèm (nhóm #{idx + 1}) "
+                    f"và tạo đúng {target_count} câu hỏi trắc nghiệm. "
+                    f"Chế độ độ khó ưu tiên: {difficulty_mode}."
+                )
+                contents = [*payload, prompt]
 
             response = client.models.generate_content(
                 model="gemini-3.5-flash-lite",
-                contents=user_prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
                     response_mime_type="application/json",
@@ -132,26 +434,17 @@ async def generate_quiz(
                     temperature=0.4,
                 ),
             )
-
-            raw_text = (response.text or "").strip()
-            if not raw_text:
-                continue
-            batch_data = json.loads(raw_text)
-            for item in batch_data.get("questions", []):
-                if len(item.get("opts", [])) == 4 and 0 <= int(item.get("ans", -1)) <= 3:
-                    all_questions.append(item)
+            all_questions.extend(parse_batch(response.text or ""))
 
         if not all_questions:
-            raise HTTPException(
-                status_code=500,
-                detail="AI không trả về câu hỏi hợp lệ từ tài liệu này.",
-            )
+            raise HTTPException(status_code=500, detail="AI không trả về câu hỏi hợp lệ từ tài liệu này.")
 
         for i, q in enumerate(all_questions[:num_questions], start=1):
             q["id"] = i
 
         return {
             "total": len(all_questions[:num_questions]),
+            "subject": subject_name,
             "questions": all_questions[:num_questions],
         }
     except HTTPException:

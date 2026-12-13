@@ -2,6 +2,8 @@ fastapi
 uvicorn
 python-multipart
 pymupdf
+python-docx
 google-genai
 pydantic
 python-dotenv
+python-pptx
