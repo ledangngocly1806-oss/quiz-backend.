@@ -1,22 +1,14 @@
 import os
 import json
 import math
-from typing import Literal
-import fitz  # PyMuPDF
+import pymupdf
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
 load_dotenv()
-
-API_KEY = os.getenv("GEMINI_API_KEY")
-if not API_KEY:
-    raise RuntimeError("Thiếu biến môi trường GEMINI_API_KEY")
-
-client = genai.Client(api_key=API_KEY)
 
 app = FastAPI(title="Dang Ly Quiz Generator API")
 
@@ -27,20 +19,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-class QuizQuestion(BaseModel):
-    id: int
-    topic: str = Field(description="Tên chương hoặc chủ đề nhỏ")
-    difficulty: Literal["easy", "medium", "hard"]
-    q: str = Field(description="Nội dung câu hỏi")
-    opts: list[str] = Field(description="Đúng 4 lựa chọn A, B, C, D")
-    ans: int = Field(ge=0, le=3, description="Chỉ số đáp án đúng từ 0 đến 3")
-    exp: str = Field(description="Giải thích chi tiết đáp án đúng và bẫy cần tránh")
-
-
-class QuizBatch(BaseModel):
-    questions: list[QuizQuestion]
-
+QUIZ_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "questions": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "topic": {"type": "STRING"},
+                    "difficulty": {"type": "STRING", "enum": ["easy", "medium", "hard"]},
+                    "q": {"type": "STRING"},
+                    "opts": {
+                        "type": "ARRAY",
+                        "items": {"type": "STRING"},
+                    },
+                    "ans": {"type": "INTEGER"},
+                    "exp": {"type": "STRING"},
+                },
+                "required": ["topic", "difficulty", "q", "opts", "ans", "exp"],
+            },
+        }
+    },
+    "required": ["questions"],
+}
 
 SYSTEM_PROMPT = """
 Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu được cung cấp.
@@ -54,7 +56,7 @@ Quy tắc bắt buộc:
 
 
 def extract_pdf_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20) -> list[str]:
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
     if total_pages == 0:
         return []
@@ -84,53 +86,78 @@ async def generate_quiz(
     num_questions: int = Form(20),
     difficulty_mode: str = Form("mixed"),
 ):
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
+        )
+
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Hiện tại chỉ hỗ trợ file .pdf")
 
-    pdf_bytes = await file.read()
-    chunks = extract_pdf_chunks(pdf_bytes, pages_per_chunk=20)
+    try:
+        pdf_bytes = await file.read()
+        chunks = extract_pdf_chunks(pdf_bytes, pages_per_chunk=20)
 
-    if not chunks:
+        if not chunks:
+            raise HTTPException(
+                status_code=400,
+                detail="Không trích xuất được chữ từ PDF (có thể đây là file PDF dạng ảnh scan).",
+            )
+
+        client = genai.Client(api_key=api_key)
+        questions_per_chunk = max(1, math.ceil(num_questions / len(chunks)))
+        all_questions: list[dict] = []
+
+        for idx, chunk_text in enumerate(chunks):
+            remaining = num_questions - len(all_questions)
+            if remaining <= 0:
+                break
+            target_count = min(questions_per_chunk, remaining)
+
+            user_prompt = (
+                f"Hãy tạo đúng {target_count} câu hỏi trắc nghiệm từ phần tài liệu #{idx + 1} dưới đây. "
+                f"Chế độ độ khó ưu tiên: {difficulty_mode}.\n\n"
+                f'TÀI LIỆU NGUỒN:\n"""\n{chunk_text}\n"""'
+            )
+
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=QUIZ_SCHEMA,
+                    temperature=0.4,
+                ),
+            )
+
+            raw_text = (response.text or "").strip()
+            if not raw_text:
+                continue
+            batch_data = json.loads(raw_text)
+            for item in batch_data.get("questions", []):
+                if len(item.get("opts", [])) == 4 and 0 <= int(item.get("ans", -1)) <= 3:
+                    all_questions.append(item)
+
+        if not all_questions:
+            raise HTTPException(
+                status_code=500,
+                detail="AI không trả về câu hỏi hợp lệ từ tài liệu này.",
+            )
+
+        for i, q in enumerate(all_questions[:num_questions], start=1):
+            q["id"] = i
+
+        return {
+            "total": len(all_questions[:num_questions]),
+            "questions": all_questions[:num_questions],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
         raise HTTPException(
-            status_code=400,
-            detail="Không trích xuất được chữ từ PDF (có thể đây là file PDF dạng ảnh scan).",
+            status_code=500,
+            detail=f"Lỗi xử lý trên server ({type(e).__name__}): {str(e)}",
         )
-
-    questions_per_chunk = max(1, math.ceil(num_questions / len(chunks)))
-    all_questions: list[dict] = []
-
-    for idx, chunk_text in enumerate(chunks):
-        remaining = num_questions - len(all_questions)
-        if remaining <= 0:
-            break
-        target_count = min(questions_per_chunk, remaining)
-
-        user_prompt = (
-            f"Hãy tạo đúng {target_count} câu hỏi trắc nghiệm từ phần tài liệu #{idx + 1} dưới đây. "
-            f"Chế độ độ khó ưu tiên: {difficulty_mode}.\n\n"
-            f'TÀI LIỆU NGUỒN:\n"""\n{chunk_text}\n"""'
-        )
-
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=QuizBatch,
-                temperature=0.4,
-            ),
-        )
-
-        batch_data = json.loads(response.text)
-        for item in batch_data.get("questions", []):
-            if len(item.get("opts", [])) == 4:
-                all_questions.append(item)
-
-    for i, q in enumerate(all_questions[:num_questions], start=1):
-        q["id"] = i
-
-    return {
-        "total": len(all_questions[:num_questions]),
-        "questions": all_questions[:num_questions],
-    }
