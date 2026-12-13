@@ -163,14 +163,14 @@ def get_subject_library_files(folder_name: str) -> list[Path]:
     return files[:MAX_FILES]
 
 
-def split_text_chunks(text: str, chunk_size: int = 12000) -> list[str]:
+def split_text_chunks(text: str, chunk_size: int = 100000) -> list[str]:
     clean = text.strip()
     if not clean:
         return []
     return [clean[i : i + chunk_size] for i in range(0, len(clean), chunk_size) if clean[i : i + chunk_size].strip()]
 
 
-def extract_pdf_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20) -> list[str]:
+def extract_pdf_chunks(pdf_bytes: bytes, pages_per_chunk: int = 80) -> list[str]:
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
     if total_pages == 0:
@@ -242,7 +242,7 @@ def process_file_bytes(
         return
     fname = (filename or "").lower()
     if fname.endswith(".pdf"):
-        extracted = extract_pdf_chunks(raw_bytes, pages_per_chunk=20)
+        extracted = extract_pdf_chunks(raw_bytes, pages_per_chunk=80)
         if extracted:
             text_chunks.extend(extracted)
         else:
@@ -275,6 +275,27 @@ def process_file_bytes(
                 status_code=400,
                 detail=f"Định dạng file '{filename}' chưa hỗ trợ. Chỉ nhận PDF, DOCX, PPTX, TXT, MD hoặc ảnh (JPG, PNG, WEBP).",
             )
+
+
+
+def merge_text_chunks(chunks: list[str], max_chars: int = 100000) -> list[str]:
+    merged: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for c in chunks:
+        c = c.strip()
+        if not c:
+            continue
+        if buf and buf_len + len(c) + 2 > max_chars:
+            merged.append("\n\n".join(buf))
+            buf = [c]
+            buf_len = len(c)
+        else:
+            buf.append(c)
+            buf_len += len(c) + 2
+    if buf:
+        merged.append("\n\n".join(buf))
+    return merged
 
 
 def batch_media_items(
@@ -387,8 +408,9 @@ async def generate_quiz(
                 raw_bytes = await f.read()
                 process_file_bytes(f.filename or "", raw_bytes, f.content_type, text_chunks, media_items)
 
-        media_batches = batch_media_items(media_items)
-        tasks: list[tuple[str, object]] = [("text", c) for c in text_chunks] + [("media", b) for b in media_batches]
+        merged_text_chunks = merge_text_chunks(text_chunks, max_chars=100000)
+        media_batches = batch_media_items(media_items, max_items=10, max_bytes=14 * 1024 * 1024)
+        tasks: list[tuple[str, object]] = [("text", c) for c in merged_text_chunks] + [("media", b) for b in media_batches]
 
         if not tasks:
             raise HTTPException(
@@ -396,8 +418,10 @@ async def generate_quiz(
                 detail="Vui lòng chọn môn có tài liệu sẵn, tải lên ít nhất 1 file (PDF, Word, TXT, Ảnh) hoặc dán văn bản.",
             )
 
-        if len(tasks) > num_questions:
-            sampled_indices = sorted({int(i * len(tasks) / num_questions) for i in range(num_questions)})
+        # Keep API calls per quiz <= 6 so Free Tier (15 requests/minute) is not exceeded
+        max_calls = min(num_questions, 6)
+        if len(tasks) > max_calls:
+            sampled_indices = sorted({int(i * len(tasks) / max_calls) for i in range(max_calls)})
             tasks = [tasks[i] for i in sampled_indices]
 
         client = genai.Client(api_key=api_key)
@@ -450,7 +474,13 @@ async def generate_quiz(
     except HTTPException:
         raise
     except Exception as e:
+        err_msg = str(e)
+        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+            raise HTTPException(
+                status_code=429,
+                detail="API Gemini miễn phí đang chạm giới hạn 15 lượt/phút. Bạn vui lòng đợi khoảng 1 phút rồi bấm Tạo đề lại nhé.",
+            )
         raise HTTPException(
             status_code=500,
-            detail=f"Lỗi xử lý trên server ({type(e).__name__}): {str(e)}",
+            detail=f"Lỗi xử lý trên server ({type(e).__name__}): {err_msg}",
         )
