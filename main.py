@@ -165,7 +165,7 @@ def get_subject_library_files(folder_name: str) -> list[Path]:
     return files[:MAX_FILES]
 
 
-def split_text_chunks(text: str, chunk_size: int = 100000) -> list[str]:
+def split_text_chunks(text: str, chunk_size: int = 35000) -> list[str]:
     clean = text.strip()
     if not clean:
         return []
@@ -384,6 +384,14 @@ def list_subjects():
 
 
 
+SAFETY_SETTINGS = [
+    types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_ONLY_HIGH"),
+    types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_ONLY_HIGH"),
+    types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_ONLY_HIGH"),
+    types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_ONLY_HIGH"),
+]
+
+
 async def call_gemini_with_retry(client, contents, max_retries: int = 3):
     last_err = None
     for attempt in range(max_retries):
@@ -396,6 +404,8 @@ async def call_gemini_with_retry(client, contents, max_retries: int = 3):
                     response_mime_type="application/json",
                     response_schema=QUIZ_SCHEMA,
                     temperature=0.4,
+                    max_output_tokens=8192,
+                    safety_settings=SAFETY_SETTINGS,
                 ),
             )
         except Exception as e:
@@ -408,13 +418,44 @@ async def call_gemini_with_retry(client, contents, max_retries: int = 3):
     raise last_err
 
 
+def extract_response_info(response) -> tuple[str, str]:
+    raw = (getattr(response, "text", None) or "").strip()
+    finish_reason = ""
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        c0 = candidates[0]
+        finish_reason = str(getattr(c0, "finish_reason", "") or "")
+        if not raw:
+            content = getattr(c0, "content", None)
+            parts = getattr(content, "parts", None) or []
+            raw = "".join(getattr(p, "text", "") or "" for p in parts).strip()
+    return raw, finish_reason
+
+
 def parse_batch(raw_text: str) -> list[dict]:
     if not raw_text:
         return []
-    data = json.loads(raw_text.strip())
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1]
+        if cleaned.endswith("```"):
+            cleaned = cleaned.rsplit("```", 1)[0].strip()
+    data = json.loads(cleaned)
+    letter_map = {"A": 0, "B": 1, "C": 2, "D": 3}
     out = []
     for item in data.get("questions", []):
-        if len(item.get("opts", [])) == 4 and 0 <= int(item.get("ans", -1)) <= 3:
+        opts = item.get("opts") or []
+        if len(opts) > 4:
+            opts = opts[:4]
+            item["opts"] = opts
+        ans_raw = item.get("ans", -1)
+        if isinstance(ans_raw, str):
+            ans_up = ans_raw.strip().upper()
+            ans_val = letter_map.get(ans_up, int(ans_up) if ans_up.isdigit() else -1)
+        else:
+            ans_val = int(ans_raw)
+        if len(opts) == 4 and 0 <= ans_val <= 3:
+            item["ans"] = ans_val
             out.append(item)
     return out
 
@@ -471,7 +512,7 @@ async def generate_quiz(
                 raw_bytes = await f.read()
                 process_file_bytes(f.filename or "", raw_bytes, f.content_type, text_chunks, media_items)
 
-        merged_text_chunks = merge_text_chunks(text_chunks, max_chars=100000)
+        merged_text_chunks = merge_text_chunks(text_chunks, max_chars=35000)
         media_batches = batch_media_items(media_items, max_items=10, max_bytes=14 * 1024 * 1024)
         tasks: list[tuple[str, object]] = [("text", c) for c in merged_text_chunks] + [("media", b) for b in media_batches]
 
@@ -489,6 +530,7 @@ async def generate_quiz(
 
         client = genai.Client(api_key=api_key)
         all_questions: list[dict] = []
+        debug_reasons: list[str] = []
         per_task = max(1, math.ceil(num_questions / len(tasks)))
 
         for idx, (kind, payload) in enumerate(tasks):
@@ -513,7 +555,11 @@ async def generate_quiz(
 
             try:
                 response = await call_gemini_with_retry(client, contents)
-                all_questions.extend(parse_batch(response.text or ""))
+                raw_txt, finish_reason = extract_response_info(response)
+                batch_qs = parse_batch(raw_txt)
+                if not batch_qs:
+                    debug_reasons.append(f"task#{idx + 1}: empty (finish={finish_reason or 'unknown'})")
+                all_questions.extend(batch_qs)
             except Exception as batch_err:
                 if kind == "media" and len(payload) > 1 and "Unable to process input image" in str(batch_err):
                     per_img = max(1, math.ceil(target_count / len(payload)))
@@ -527,14 +573,20 @@ async def generate_quiz(
                                 f"Chế độ độ khó ưu tiên: {difficulty_mode}."
                             )
                             res_single = await call_gemini_with_retry(client, [single_part, single_prompt])
-                            all_questions.extend(parse_batch(res_single.text or ""))
-                        except Exception:
+                            s_txt, s_finish = extract_response_info(res_single)
+                            s_qs = parse_batch(s_txt)
+                            if not s_qs:
+                                debug_reasons.append(f"single_img: empty (finish={s_finish or 'unknown'})")
+                            all_questions.extend(s_qs)
+                        except Exception as s_err:
+                            debug_reasons.append(f"single_img_err: {type(s_err).__name__}")
                             continue
                 else:
                     raise
 
         if not all_questions:
-            raise HTTPException(status_code=500, detail="AI không trả về câu hỏi hợp lệ từ tài liệu này.")
+            reason_note = f" Chi tiết: {'; '.join(debug_reasons[:3])}" if debug_reasons else ""
+            raise HTTPException(status_code=500, detail=f"AI không trả về câu hỏi hợp lệ từ tài liệu này.{reason_note}")
 
         for i, q in enumerate(all_questions[:num_questions], start=1):
             q["id"] = i
