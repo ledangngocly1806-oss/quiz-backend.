@@ -439,6 +439,14 @@ SAFETY_SETTINGS = [
 
 
 
+
+def format_key_label(key: str, idx: int, provider: str, is_user_key: bool = False) -> str:
+    tail = key[-4:] if len(key) >= 4 else key
+    if is_user_key:
+        return f"{provider} Key riêng (...{tail})"
+    return f"{provider} Key #{idx + 1} (...{tail})"
+
+
 def collect_gemini_keys(user_api_key: str = "") -> list[str]:
     keys: list[str] = []
     if user_api_key and user_api_key.strip():
@@ -773,6 +781,9 @@ async def generate_quiz(
         all_questions: list[dict] = []
         debug_reasons: list[str] = []
         used_models: list[str] = []
+        used_keys: list[str] = []
+        is_user_gemini = bool(user_api_key and user_api_key.strip())
+        is_user_openai = bool(user_openai_key and user_openai_key.strip())
         per_task = max(1, math.ceil(num_questions / len(tasks)))
 
         for idx, (kind, payload) in enumerate(tasks):
@@ -798,8 +809,9 @@ async def generate_quiz(
             task_succeeded = False
             last_gemini_err = None
 
-            for g_key in gemini_keys:
+            for g_idx, g_key in enumerate(gemini_keys):
                 g_client = genai.Client(api_key=g_key)
+                g_label = format_key_label(g_key, g_idx, "Gemini", is_user_gemini)
                 try:
                     response, used_m = await call_gemini_with_retry(g_client, contents, model_choice=model_name)
                     if used_m not in used_models:
@@ -807,6 +819,8 @@ async def generate_quiz(
                     raw_txt, finish_reason = extract_response_info(response)
                     batch_qs = parse_batch(raw_txt)
                     if batch_qs:
+                        if g_label not in used_keys:
+                            used_keys.append(g_label)
                         all_questions.extend(batch_qs)
                         task_succeeded = True
                         break
@@ -830,6 +844,8 @@ async def generate_quiz(
                                 s_txt, _ = extract_response_info(res_single)
                                 s_qs = parse_batch(s_txt)
                                 if s_qs:
+                                    if g_label not in used_keys:
+                                        used_keys.append(g_label)
                                     all_questions.extend(s_qs)
                                     task_succeeded = True
                             except Exception:
@@ -845,6 +861,9 @@ async def generate_quiz(
                     if oa_qs:
                         if oa_model not in used_models:
                             used_models.append(oa_model)
+                        oa_label = format_key_label(openai_keys[0], 0, "OpenAI/ChatGPT", is_user_openai)
+                        if oa_label not in used_keys:
+                            used_keys.append(oa_label)
                         all_questions.extend(oa_qs)
                         task_succeeded = True
                 except Exception as oa_err:
@@ -864,6 +883,7 @@ async def generate_quiz(
             "total": len(all_questions[:num_questions]),
             "subject": subject_name,
             "model_used": ", ".join(used_models),
+            "key_used": ", ".join(used_keys),
             "questions": all_questions[:num_questions],
         }
     except HTTPException:
