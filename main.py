@@ -1,6 +1,7 @@
 import io
 import base64
-import httpx
+import urllib.request
+import urllib.error
 import asyncio
 import os
 import json
@@ -523,65 +524,86 @@ async def call_openai_quiz(
     else:
         user_content.append({"type": "text", "text": json_instruction})
 
+    def _post_json(url: str, key: str, payload_dict: dict, timeout_sec: float = 90.0) -> dict:
+        req_obj = urllib.request.Request(
+            url,
+            data=json.dumps(payload_dict).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req_obj, timeout=timeout_sec) as r:
+            return json.loads(r.read().decode("utf-8"))
+
     last_err = None
-    async with httpx.AsyncClient(timeout=90.0) as http:
-        for key in openai_keys:
-            try:
-                resp = await http.post(
-                    f"{base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model_id,
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_content},
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.4,
-                    },
-                )
-                if resp.status_code != 200:
-                    last_err = RuntimeError(f"OpenAI HTTP {resp.status_code}: {resp.text[:300]}")
-                    continue
-                data = resp.json()
-                text_out = data["choices"][0]["message"]["content"]
-                return text_out, f"{model_id} (ChatGPT)"
-            except Exception as e:
-                last_err = e
-                continue
+    for key in openai_keys:
+        try:
+            data = await asyncio.to_thread(
+                _post_json,
+                f"{base_url}/chat/completions",
+                key,
+                {
+                    "model": model_id,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.4,
+                },
+                90.0,
+            )
+            text_out = data["choices"][0]["message"]["content"]
+            return text_out, f"{model_id} (ChatGPT)"
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="ignore")[:300]
+            last_err = RuntimeError(f"OpenAI HTTP {he.code}: {err_body}")
+            continue
+        except Exception as e:
+            last_err = e
+            continue
     raise last_err or RuntimeError("Không gọi được OpenAI/ChatGPT.")
 
 
 async def call_openai_text(openai_keys: list[str], prompt: str, temperature: float = 0.4) -> str:
     base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
     model_id = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    def _post_text(url: str, key: str, payload_dict: dict) -> dict:
+        req_obj = urllib.request.Request(
+            url,
+            data=json.dumps(payload_dict).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req_obj, timeout=60.0) as r:
+            return json.loads(r.read().decode("utf-8"))
+
     last_err = None
-    async with httpx.AsyncClient(timeout=60.0) as http:
-        for key in openai_keys:
-            try:
-                resp = await http.post(
-                    f"{base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model_id,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": temperature,
-                    },
-                )
-                if resp.status_code != 200:
-                    last_err = RuntimeError(f"OpenAI HTTP {resp.status_code}: {resp.text[:200]}")
-                    continue
-                data = resp.json()
-                return (data["choices"][0]["message"]["content"] or "").strip()
-            except Exception as e:
-                last_err = e
-                continue
+    for key in openai_keys:
+        try:
+            data = await asyncio.to_thread(
+                _post_text,
+                f"{base_url}/chat/completions",
+                key,
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": temperature,
+                },
+            )
+            return (data["choices"][0]["message"]["content"] or "").strip()
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="ignore")[:200]
+            last_err = RuntimeError(f"OpenAI HTTP {he.code}: {err_body}")
+            continue
+        except Exception as e:
+            last_err = e
+            continue
     if last_err:
         raise last_err
     return ""
