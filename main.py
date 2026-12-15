@@ -1,4 +1,6 @@
 import io
+import base64
+import httpx
 import asyncio
 import os
 import json
@@ -28,6 +30,26 @@ app.add_middleware(
 )
 
 MAX_FILES = 50
+MODEL_CANDIDATES = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-pro",
+    "gemini-3-pro-preview",
+    "gemini-2.5-pro",
+]
+PRO_FIRST_CANDIDATES = [
+    "gemini-3.5-pro",
+    "gemini-3-pro-preview",
+    "gemini-2.5-pro",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
 BASE_DIR = Path(__file__).resolve().parent
 LIBRARY_DIR = BASE_DIR / "library"
 
@@ -364,6 +386,29 @@ def health_check():
     return {"status": "ok", "service": "Dang Ly Quiz API", "max_files": MAX_FILES}
 
 
+
+@app.get("/api/models")
+def list_available_models(user_api_key: str = ""):
+    api_key = user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Chưa có API Key để kiểm tra danh sách model.")
+    try:
+        client = genai.Client(api_key=api_key)
+        models = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            short_name = name.replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            actions_str = " ".join(str(a) for a in actions)
+            if short_name and ("gemini" in short_name.lower() or "gemma" in short_name.lower()):
+                if not actions or "generateContent" in actions_str:
+                    display = getattr(m, "display_name", "") or short_name
+                    models.append({"id": short_name, "name": display})
+        return {"models": models}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Không lấy được danh sách model: {str(e)}")
+
+
 @app.get("/api/subjects")
 def list_subjects():
     sync_library_zips()
@@ -393,29 +438,201 @@ SAFETY_SETTINGS = [
 ]
 
 
-async def call_gemini_with_retry(client, contents, max_retries: int = 3):
+
+def collect_gemini_keys(user_api_key: str = "") -> list[str]:
+    keys: list[str] = []
+    if user_api_key and user_api_key.strip():
+        for k in user_api_key.replace("\n", ",").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+        return keys
+
+    env_names = ["GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY_4", "GEMINI_API_KEY_5"]
+    for name in env_names:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            continue
+        for k in raw.replace("\n", ",").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+    return keys
+
+
+def collect_openai_keys(user_openai_key: str = "") -> list[str]:
+    keys: list[str] = []
+    if user_openai_key and user_openai_key.strip():
+        for k in user_openai_key.replace("\n", ",").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+        return keys
+
+    for name in ["OPENAI_API_KEY", "OPENAI_API_KEY_2", "OPENAI_API_KEY_3"]:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            continue
+        for k in raw.replace("\n", ",").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+    return keys
+
+
+async def call_openai_quiz(
+    openai_keys: list[str],
+    contents,
+    is_media: bool = False,
+) -> tuple[str, str]:
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    model_id = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+
+    if not is_media:
+        user_content = str(contents)
+    else:
+        content_parts = []
+        for item in contents:
+            if isinstance(item, str):
+                content_parts.append({"type": "text", "text": item})
+            else:
+                inline = getattr(item, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    mime = getattr(inline, "mime_type", None) or "image/jpeg"
+                    b64 = base64.b64encode(inline.data).decode("ascii")
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    })
+        user_content = content_parts
+
+    json_instruction = (
+        '\n\nTrả về JSON hợp lệ theo đúng cấu trúc: '
+        '{"questions": [{"topic": "...", "difficulty": "easy|medium|hard", "q": "...", "opts": ["...", "...", "...", "..."], "ans": 0, "exp": "..."}]}.'
+    )
+    if isinstance(user_content, str):
+        user_content = user_content + json_instruction
+    else:
+        user_content.append({"type": "text", "text": json_instruction})
+
     last_err = None
-    for attempt in range(max_retries):
-        try:
-            return client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    response_schema=QUIZ_SCHEMA,
-                    temperature=0.4,
-                    max_output_tokens=8192,
-                    safety_settings=SAFETY_SETTINGS,
-                ),
-            )
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < max_retries - 1:
-                await asyncio.sleep(2 * (attempt + 1))
+    async with httpx.AsyncClient(timeout=90.0) as http:
+        for key in openai_keys:
+            try:
+                resp = await http.post(
+                    f"{base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": user_content},
+                        ],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.4,
+                    },
+                )
+                if resp.status_code != 200:
+                    last_err = RuntimeError(f"OpenAI HTTP {resp.status_code}: {resp.text[:300]}")
+                    continue
+                data = resp.json()
+                text_out = data["choices"][0]["message"]["content"]
+                return text_out, f"{model_id} (ChatGPT)"
+            except Exception as e:
+                last_err = e
                 continue
-            raise
+    raise last_err or RuntimeError("Không gọi được OpenAI/ChatGPT.")
+
+
+async def call_openai_text(openai_keys: list[str], prompt: str, temperature: float = 0.4) -> str:
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    model_id = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    last_err = None
+    async with httpx.AsyncClient(timeout=60.0) as http:
+        for key in openai_keys:
+            try:
+                resp = await http.post(
+                    f"{base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": temperature,
+                    },
+                )
+                if resp.status_code != 200:
+                    last_err = RuntimeError(f"OpenAI HTTP {resp.status_code}: {resp.text[:200]}")
+                    continue
+                data = resp.json()
+                return (data["choices"][0]["message"]["content"] or "").strip()
+            except Exception as e:
+                last_err = e
+                continue
+    if last_err:
+        raise last_err
+    return ""
+
+
+def build_model_order(model_choice: str) -> list[str]:
+    choice = (model_choice or "auto").strip()
+    if not choice or choice == "auto":
+        return list(MODEL_CANDIDATES)
+    if choice == "auto-pro":
+        return list(PRO_FIRST_CANDIDATES)
+    ordered = [choice]
+    for m in MODEL_CANDIDATES:
+        if m != choice:
+            ordered.append(m)
+    return ordered
+
+
+async def call_gemini_with_retry(
+    client,
+    contents,
+    model_choice: str = "auto",
+    max_retries_per_model: int = 2,
+):
+    models_to_try = build_model_order(model_choice)
+    last_err = None
+    for model_name in models_to_try:
+        for attempt in range(max_retries_per_model):
+            try:
+                res = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=QUIZ_SCHEMA,
+                        temperature=0.4,
+                        max_output_tokens=8192,
+                        safety_settings=SAFETY_SETTINGS,
+                    ),
+                )
+                return res, model_name
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                is_retryable_overload = "503" in err_str or "UNAVAILABLE" in err_str
+                is_switchable = (
+                    "404" in err_str
+                    or "NOT_FOUND" in err_str
+                    or "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                    or is_retryable_overload
+                )
+                if is_retryable_overload and attempt < max_retries_per_model - 1:
+                    await asyncio.sleep(1.5)
+                    continue
+                if is_switchable:
+                    break
+                raise
     raise last_err
 
 
@@ -466,17 +683,21 @@ async def generate_quiz(
     files: list[UploadFile] = File(default=[]),
     pasted_text: str = Form(""),
     user_api_key: str = Form(""),
+    user_openai_key: str = Form(""),
     subject_id: str = Form(""),
     source_mode: str = Form("upload"),
     selected_library_files: str = Form(""),
     num_questions: int = Form(20),
     difficulty_mode: str = Form("mixed"),
+    model_name: str = Form("auto"),
+    custom_instruction: str = Form(""),
 ):
-    api_key = user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    gemini_keys = collect_gemini_keys(user_api_key)
+    openai_keys = collect_openai_keys(user_openai_key)
+    if not gemini_keys and not openai_keys:
         raise HTTPException(
             status_code=500,
-            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
+            detail="Server chưa có GEMINI_API_KEY hoặc OPENAI_API_KEY trong mục Environment trên Render.",
         )
 
     if len(files) > MAX_FILES:
@@ -546,9 +767,12 @@ async def generate_quiz(
             sampled_indices = sorted({int(i * len(tasks) / max_calls) for i in range(max_calls)})
             tasks = [tasks[i] for i in sampled_indices]
 
-        client = genai.Client(api_key=api_key)
+        extra_req = custom_instruction.strip()
+        extra_note = f"\nYÊU CẦU RIÊNG CỦA NGƯỜI DÙNG (ưu tiên thực hiện): {extra_req}" if extra_req else ""
+
         all_questions: list[dict] = []
         debug_reasons: list[str] = []
+        used_models: list[str] = []
         per_task = max(1, math.ceil(num_questions / len(tasks)))
 
         for idx, (kind, payload) in enumerate(tasks):
@@ -560,47 +784,74 @@ async def generate_quiz(
             if kind == "text":
                 contents = (
                     f"{subject_context}Hãy tạo đúng {target_count} câu hỏi trắc nghiệm từ phần tài liệu #{idx + 1} dưới đây. "
-                    f"Chế độ độ khó ưu tiên: {difficulty_mode}.\n\n"
+                    f"Chế độ độ khó ưu tiên: {difficulty_mode}.{extra_note}\n\n"
                     f'TÀI LIỆU NGUỒN:\n"""\n{payload}\n"""'
                 )
             else:
                 prompt = (
                     f"{subject_context}Hãy đọc kỹ toàn bộ nội dung trong các hình ảnh/tài liệu đính kèm (nhóm #{idx + 1}) "
                     f"và tạo đúng {target_count} câu hỏi trắc nghiệm. "
-                    f"Chế độ độ khó ưu tiên: {difficulty_mode}."
+                    f"Chế độ độ khó ưu tiên: {difficulty_mode}.{extra_note}"
                 )
                 contents = [*payload, prompt]
 
-            try:
-                response = await call_gemini_with_retry(client, contents)
-                raw_txt, finish_reason = extract_response_info(response)
-                batch_qs = parse_batch(raw_txt)
-                if not batch_qs:
+            task_succeeded = False
+            last_gemini_err = None
+
+            for g_key in gemini_keys:
+                g_client = genai.Client(api_key=g_key)
+                try:
+                    response, used_m = await call_gemini_with_retry(g_client, contents, model_choice=model_name)
+                    if used_m not in used_models:
+                        used_models.append(used_m)
+                    raw_txt, finish_reason = extract_response_info(response)
+                    batch_qs = parse_batch(raw_txt)
+                    if batch_qs:
+                        all_questions.extend(batch_qs)
+                        task_succeeded = True
+                        break
                     debug_reasons.append(f"task#{idx + 1}: empty (finish={finish_reason or 'unknown'})")
-                all_questions.extend(batch_qs)
-            except Exception as batch_err:
-                if kind == "media" and len(payload) > 1 and "Unable to process input image" in str(batch_err):
-                    per_img = max(1, math.ceil(target_count / len(payload)))
-                    for single_part in payload:
-                        if len(all_questions) >= num_questions:
+                except Exception as batch_err:
+                    last_gemini_err = batch_err
+                    if kind == "media" and len(payload) > 1 and "Unable to process input image" in str(batch_err):
+                        per_img = max(1, math.ceil(target_count / len(payload)))
+                        for single_part in payload:
+                            if len(all_questions) >= num_questions:
+                                break
+                            try:
+                                single_prompt = (
+                                    f"{subject_context}Hãy đọc kỹ nội dung trong hình ảnh đính kèm và tạo đúng "
+                                    f"{min(per_img, num_questions - len(all_questions))} câu hỏi trắc nghiệm. "
+                                    f"Chế độ độ khó ưu tiên: {difficulty_mode}."
+                                )
+                                res_single, used_s = await call_gemini_with_retry(g_client, [single_part, single_prompt], model_choice=model_name)
+                                if used_s not in used_models:
+                                    used_models.append(used_s)
+                                s_txt, _ = extract_response_info(res_single)
+                                s_qs = parse_batch(s_txt)
+                                if s_qs:
+                                    all_questions.extend(s_qs)
+                                    task_succeeded = True
+                            except Exception:
+                                continue
+                        if task_succeeded:
                             break
-                        try:
-                            single_prompt = (
-                                f"{subject_context}Hãy đọc kỹ nội dung trong hình ảnh đính kèm và tạo đúng "
-                                f"{min(per_img, num_questions - len(all_questions))} câu hỏi trắc nghiệm. "
-                                f"Chế độ độ khó ưu tiên: {difficulty_mode}."
-                            )
-                            res_single = await call_gemini_with_retry(client, [single_part, single_prompt])
-                            s_txt, s_finish = extract_response_info(res_single)
-                            s_qs = parse_batch(s_txt)
-                            if not s_qs:
-                                debug_reasons.append(f"single_img: empty (finish={s_finish or 'unknown'})")
-                            all_questions.extend(s_qs)
-                        except Exception as s_err:
-                            debug_reasons.append(f"single_img_err: {type(s_err).__name__}")
-                            continue
-                else:
-                    raise
+                    continue
+
+            if not task_succeeded and openai_keys:
+                try:
+                    oa_txt, oa_model = await call_openai_quiz(openai_keys, contents, is_media=(kind == "media"))
+                    oa_qs = parse_batch(oa_txt)
+                    if oa_qs:
+                        if oa_model not in used_models:
+                            used_models.append(oa_model)
+                        all_questions.extend(oa_qs)
+                        task_succeeded = True
+                except Exception as oa_err:
+                    debug_reasons.append(f"openai_err: {type(oa_err).__name__}")
+
+            if not task_succeeded and last_gemini_err and not openai_keys:
+                raise last_gemini_err
 
         if not all_questions:
             reason_note = f" Chi tiết: {'; '.join(debug_reasons[:3])}" if debug_reasons else ""
@@ -612,6 +863,7 @@ async def generate_quiz(
         return {
             "total": len(all_questions[:num_questions]),
             "subject": subject_name,
+            "model_used": ", ".join(used_models),
             "questions": all_questions[:num_questions],
         }
     except HTTPException:
@@ -634,6 +886,39 @@ async def generate_quiz(
         )
 
 
+
+async def call_gemini_text_with_fallback(client, prompt: str, model_choice: str = "auto", max_output_tokens: int = 1500, temperature: float = 0.4) -> str:
+    last_err = None
+    for m_name in build_model_order(model_choice):
+        for attempt in range(2):
+            try:
+                res = client.models.generate_content(
+                    model=m_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        safety_settings=SAFETY_SETTINGS,
+                    ),
+                )
+                txt, _ = extract_response_info(res)
+                if txt:
+                    return txt
+                break
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt == 0:
+                    await asyncio.sleep(1.5)
+                    continue
+                if any(k in err_str for k in ("404", "NOT_FOUND", "429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+                    break
+                raise
+    if last_err:
+        raise last_err
+    return ""
+
+
 class ExplainRequest(BaseModel):
     subject: str = ""
     question: str
@@ -643,16 +928,11 @@ class ExplainRequest(BaseModel):
     exp: str = ""
     user_followup: str = "Giải thích chi tiết tại sao đáp án đúng lại đúng và vì sao các đáp án còn lại sai."
     user_api_key: str = ""
+    user_openai_key: str = ""
 
 
 @app.post("/api/explain-question")
 async def explain_question(req: ExplainRequest):
-    api_key = req.user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
-        )
 
     letters = ["A", "B", "C", "D"]
     opts_text = "\n".join(f"{letters[i]}. {opt}" for i, opt in enumerate(req.opts[:4]))
@@ -675,34 +955,25 @@ async def explain_question(req: ExplainRequest):
         f"Hãy trả lời rõ ràng, ngắn gọn, dễ hiểu bằng tiếng Việt (dùng gạch đầu dòng nếu cần)."
     )
 
+    g_keys = collect_gemini_keys(req.user_api_key)
+    oa_keys = collect_openai_keys(req.user_openai_key)
+    if not g_keys and not oa_keys:
+        raise HTTPException(status_code=500, detail="Chưa có API Key trên server.")
     try:
-        client = genai.Client(api_key=api_key)
-        last_err = None
-        for attempt in range(3):
+        answer_text = ""
+        for gk in g_keys:
             try:
-                res = client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.4,
-                        max_output_tokens=1500,
-                        safety_settings=SAFETY_SETTINGS,
-                    ),
-                )
-                answer_text, _ = extract_response_info(res)
-                if not answer_text:
-                    raise HTTPException(status_code=500, detail="AI không trả về nội dung giải thích.")
-                return {"answer": answer_text}
-            except HTTPException:
-                raise
-            except Exception as e:
-                last_err = e
-                err_str = str(e)
-                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
-                    await asyncio.sleep(2 * (attempt + 1))
-                    continue
-                raise
-        raise last_err
+                client = genai.Client(api_key=gk)
+                answer_text = await call_gemini_text_with_fallback(client, prompt, model_choice="auto", max_output_tokens=1500, temperature=0.4)
+                if answer_text:
+                    break
+            except Exception:
+                continue
+        if not answer_text and oa_keys:
+            answer_text = await call_openai_text(oa_keys, prompt, temperature=0.4)
+        if not answer_text:
+            raise HTTPException(status_code=500, detail="AI không trả về nội dung giải thích.")
+        return {"answer": answer_text}
     except HTTPException:
         raise
     except Exception as e:
@@ -723,16 +994,11 @@ class ChatTutorRequest(BaseModel):
     subject: str = ""
     messages: list[ChatMessage]
     user_api_key: str = ""
+    user_openai_key: str = ""
 
 
 @app.post("/api/chat-tutor")
 async def chat_tutor(req: ChatTutorRequest):
-    api_key = req.user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Server chưa có GEMINI_API_KEY. Bạn có thể nhập API Key riêng ở màn hình chính.",
-        )
 
     history_lines = []
     for m in req.messages[-12:]:
@@ -746,34 +1012,25 @@ async def chat_tutor(req: ChatTutorRequest):
         f"{convo_text}\n\nTrợ lý AI:"
     )
 
+    g_keys = collect_gemini_keys(req.user_api_key)
+    oa_keys = collect_openai_keys(req.user_openai_key)
+    if not g_keys and not oa_keys:
+        raise HTTPException(status_code=500, detail="Chưa có API Key trên server.")
     try:
-        client = genai.Client(api_key=api_key)
-        last_err = None
-        for attempt in range(3):
+        answer_text = ""
+        for gk in g_keys:
             try:
-                res = client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.5,
-                        max_output_tokens=1500,
-                        safety_settings=SAFETY_SETTINGS,
-                    ),
-                )
-                answer_text, _ = extract_response_info(res)
-                if not answer_text:
-                    raise HTTPException(status_code=500, detail="AI không trả về câu trả lời.")
-                return {"answer": answer_text}
-            except HTTPException:
-                raise
-            except Exception as e:
-                last_err = e
-                err_str = str(e)
-                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
-                    await asyncio.sleep(2 * (attempt + 1))
-                    continue
-                raise
-        raise last_err
+                client = genai.Client(api_key=gk)
+                answer_text = await call_gemini_text_with_fallback(client, prompt, model_choice="auto", max_output_tokens=1500, temperature=0.5)
+                if answer_text:
+                    break
+            except Exception:
+                continue
+        if not answer_text and oa_keys:
+            answer_text = await call_openai_text(oa_keys, prompt, temperature=0.5)
+        if not answer_text:
+            raise HTTPException(status_code=500, detail="AI không trả về câu trả lời.")
+        return {"answer": answer_text}
     except HTTPException:
         raise
     except Exception as e:
