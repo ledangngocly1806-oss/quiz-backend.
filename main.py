@@ -5,6 +5,7 @@ import urllib.error
 import asyncio
 import os
 import json
+import re
 import math
 import zipfile
 from pathlib import Path
@@ -521,6 +522,8 @@ async def call_openai_quiz(
 
     if not is_media:
         user_content = str(contents)
+        if "api.groq.com" in base_url and len(user_content) > 12000:
+            user_content = user_content[:12000] + "\n\n[Đã rút gọn phần cuối tài liệu để phù hợp giới hạn token/phút của Groq.]"
     else:
         content_parts = []
         for item in contents:
@@ -553,6 +556,7 @@ async def call_openai_quiz(
             headers={
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (compatible; DangLyQuizBackend/1.0)",
             },
             method="POST",
         )
@@ -562,21 +566,23 @@ async def call_openai_quiz(
     last_err = None
     for key in openai_keys:
         try:
-            data = await asyncio.to_thread(
-                _post_json,
-                f"{base_url}/chat/completions",
-                key,
-                {
-                    "model": model_id,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_content},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.3,
-                },
-                90.0,
-            )
+            payload_body = {
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.3,
+            }
+            try:
+                data = await asyncio.to_thread(_post_json, f"{base_url}/chat/completions", key, payload_body, 90.0)
+            except urllib.error.HTTPError as he_rf:
+                if he_rf.code == 400:
+                    payload_body.pop("response_format", None)
+                    data = await asyncio.to_thread(_post_json, f"{base_url}/chat/completions", key, payload_body, 90.0)
+                else:
+                    raise
             text_out = data["choices"][0]["message"]["content"]
             return text_out, f"{model_id} ({provider_name})"
         except urllib.error.HTTPError as he:
@@ -608,6 +614,7 @@ async def call_openai_text(
             headers={
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (compatible; DangLyQuizBackend/1.0)",
             },
             method="POST",
         )
@@ -763,11 +770,15 @@ def extract_response_info(response) -> tuple[str, str]:
 def parse_batch(raw_text: str) -> list[dict]:
     if not raw_text:
         return []
-    cleaned = raw_text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.endswith("```"):
             cleaned = cleaned.rsplit("```", 1)[0].strip()
+    if not cleaned.startswith("{"):
+        m_json = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if m_json:
+            cleaned = m_json.group(0)
     data = json.loads(cleaned)
     letter_map = {"A": 0, "B": 1, "C": 2, "D": 3}
     out = []
@@ -1035,7 +1046,7 @@ async def generate_quiz(
                         all_questions.extend(gq_qs)
                         task_succeeded = True
                 except Exception as gq_err:
-                    debug_reasons.append(f"groq_err: {type(gq_err).__name__}")
+                    debug_reasons.append(f"groq_err: {str(gq_err)[:200]}")
 
             if not task_succeeded and openai_keys:
                 try:
@@ -1050,7 +1061,7 @@ async def generate_quiz(
                         all_questions.extend(oa_qs)
                         task_succeeded = True
                 except Exception as oa_err:
-                    debug_reasons.append(f"openai_err: {type(oa_err).__name__}")
+                    debug_reasons.append(f"openai_err: {str(oa_err)[:200]}")
 
             if not task_succeeded and last_gemini_err and not groq_keys and not openai_keys:
                 raise last_gemini_err
