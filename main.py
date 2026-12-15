@@ -32,14 +32,14 @@ app.add_middleware(
 
 MAX_FILES = 50
 MODEL_CANDIDATES = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
     "gemini-3.5-pro",
     "gemini-3-pro-preview",
     "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 PRO_FIRST_CANDIDATES = [
     "gemini-3.5-pro",
@@ -111,12 +111,14 @@ QUIZ_SCHEMA = {
 
 SYSTEM_PROMPT = """
 Bạn là giảng viên đại học chuyên ra đề thi trắc nghiệm cuối kỳ dựa trên tài liệu (văn bản, Word, PDF hoặc hình ảnh) được cung cấp.
-Quy tắc bắt buộc:
-1. Phân bổ độ khó: 30% Nhận biết (easy), 40% Thông hiểu (medium), 30% Vận dụng/Gài bẫy so sánh (hard).
-2. Đáp án nhiễu phải lấy từ chính các khái niệm dễ nhầm trong tài liệu (tráo đổi chủ thể, mốc thời gian, điều kiện luật), không viết đáp án sai ngớ ngẩn.
-3. Độ dài 4 phương án (opts) phải tương đương nhau; trả về đúng 4 phương án.
-4. Mỗi câu có phần giải thích (exp) ngắn gọn, bám sát tài liệu.
-5. Không bịa đặt kiến thức ngoài tài liệu được cung cấp.
+Quy tắc bắt buộc (TUYỆT ĐỐI TUÂN THỦ):
+1. ĐỘ CHÍNH XÁC TUYỆT ĐỐI & TRỌNG TÂM UCP 600: Chỉ ra câu hỏi dựa trên thông tin CÓ THẬT trong tài liệu nguồn. Chủ yếu sử dụng quy tắc UCP 600 làm căn cứ trọng tâm; các luật khác (như ULB 1930, ULC 1931, Luật CCCCN 2005, ISBP...) rất ít khi nhắc đến và chỉ dùng khi tài liệu đề cập trực tiếp. Nếu tài liệu là slide gợi mở (chỉ có câu hỏi thảo luận), phải dùng kiến thức chuyên môn chuẩn xác 100%, TUYỆT ĐỐI KHÔNG BỊA ĐẶT số liệu, mốc ngày, điều khoản hay quy tắc sai.
+2. GHI RÕ NGUỒN / CĂN CỨ TRONG ĐÁP ÁN (exp): Mọi câu hỏi bắt buộc kết thúc phần giải thích (exp) bằng nguồn trích xuất hoặc căn cứ cụ thể theo đúng 1 trong 2 mẫu sau:
+   - Nếu trích từ file tài liệu: "(Nguồn: <tên file trong thẻ [Nguồn file: ...]> — trang/mục/điều khoản ...)"
+   - Nếu mở rộng từ kiến thức chuẩn hoặc slide gợi mở: "(Căn cứ: UCP 600 — Điều ... / Kiến thức chuyên môn chuẩn)"
+3. DUY NHẤT 1 ĐÁP ÁN ĐÚNG: Mỗi câu phải có đúng 4 phương án (opts) với độ dài tương đương nhau. Chỉ có DUY NHẤT 1 phương án đúng hoàn toàn; 3 phương án nhiễu phải sai rõ ràng, không gây tranh cãi hoặc có 2 đáp án cùng đúng.
+4. KIỂM TRA CHÉO CHỈ SỐ ans: Quy ước ans là chỉ số 0-based (0 = A, 1 = B, 2 = C, 3 = D). Trước khi xuất JSON, bắt buộc đối chiếu để opts[ans] khớp 100% với đáp án đúng và phần exp. Không ghi tiền tố "A. ", "B. ", "C. ", "D. " vào đầu nội dung opts.
+5. Phân bổ độ khó: 30% Nhận biết (easy), 40% Thông hiểu (medium), 30% Vận dụng/Gài bẫy so sánh (hard). Không hỏi các câu mơ hồ kiểu "Theo trang slide..." hay "Nội dung nào không có trong tài liệu".
 """.strip()
 
 IMAGE_MIME_MAP = {
@@ -296,7 +298,7 @@ def process_file_bytes(
     if fname.endswith(".pdf"):
         extracted = extract_pdf_chunks(raw_bytes, pages_per_chunk=80)
         if extracted:
-            text_chunks.extend(extracted)
+            text_chunks.extend([f"[Nguồn file: {filename}]\n{c}" for c in extracted])
         else:
             scanned_jpegs = render_scanned_pdf_to_jpegs(raw_bytes, max_pages=20, dpi=150)
             if not scanned_jpegs:
@@ -307,12 +309,12 @@ def process_file_bytes(
         extracted = extract_docx_chunks(raw_bytes)
         if not extracted:
             raise HTTPException(status_code=400, detail=f"File Word '{filename}' không có nội dung chữ.")
-        text_chunks.extend(extracted)
+        text_chunks.extend([f"[Nguồn file: {filename}]\n{c}" for c in extracted])
     elif fname.endswith(".pptx"):
         extracted = extract_pptx_chunks(raw_bytes)
         if not extracted:
             raise HTTPException(status_code=400, detail=f"File PowerPoint '{filename}' không có nội dung chữ.")
-        text_chunks.extend(extracted)
+        text_chunks.extend([f"[Nguồn file: {filename}]\n{c}" for c in extracted])
     elif fname.endswith(".ppt"):
         raise HTTPException(
             status_code=400,
@@ -320,7 +322,7 @@ def process_file_bytes(
         )
     elif fname.endswith(".txt") or fname.endswith(".md"):
         decoded = raw_bytes.decode("utf-8", errors="ignore")
-        text_chunks.extend(split_text_chunks(decoded))
+        text_chunks.extend([f"[Nguồn file: {filename}]\n{c}" for c in split_text_chunks(decoded)])
     else:
         ext = os.path.splitext(fname)[1]
         mime = IMAGE_MIME_MAP.get(ext) or content_type
@@ -489,13 +491,33 @@ def collect_openai_keys(user_openai_key: str = "") -> list[str]:
     return keys
 
 
+def collect_groq_keys() -> list[str]:
+    keys: list[str] = []
+    for name in ["GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"]:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            continue
+        for k in raw.replace("\n", ",").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+    return keys
+
+
 async def call_openai_quiz(
     openai_keys: list[str],
     contents,
     is_media: bool = False,
+    base_url_override: str = "",
+    model_override: str = "",
+    provider_name: str = "ChatGPT",
 ) -> tuple[str, str]:
-    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
-    model_id = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    base_url = (base_url_override or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).strip().rstrip("/")
+    model_id = (model_override or os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip() or "gpt-4o-mini"
+    if not base_url_override and any(k.startswith("gsk_") for k in openai_keys) and base_url == "https://api.openai.com/v1":
+        base_url = "https://api.groq.com/openai/v1"
+        model_id = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+        provider_name = "Groq"
 
     if not is_media:
         user_content = str(contents)
@@ -551,12 +573,12 @@ async def call_openai_quiz(
                         {"role": "user", "content": user_content},
                     ],
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.4,
+                    "temperature": 0.3,
                 },
                 90.0,
             )
             text_out = data["choices"][0]["message"]["content"]
-            return text_out, f"{model_id} (ChatGPT)"
+            return text_out, f"{model_id} ({provider_name})"
         except urllib.error.HTTPError as he:
             err_body = he.read().decode("utf-8", errors="ignore")[:300]
             last_err = RuntimeError(f"OpenAI HTTP {he.code}: {err_body}")
@@ -567,9 +589,18 @@ async def call_openai_quiz(
     raise last_err or RuntimeError("Không gọi được OpenAI/ChatGPT.")
 
 
-async def call_openai_text(openai_keys: list[str], prompt: str, temperature: float = 0.4) -> str:
-    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
-    model_id = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+async def call_openai_text(
+    openai_keys: list[str],
+    prompt: str,
+    temperature: float = 0.4,
+    base_url_override: str = "",
+    model_override: str = "",
+) -> str:
+    base_url = (base_url_override or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).strip().rstrip("/")
+    model_id = (model_override or os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip() or "gpt-4o-mini"
+    if not base_url_override and any(k.startswith("gsk_") for k in openai_keys) and base_url == "https://api.openai.com/v1":
+        base_url = "https://api.groq.com/openai/v1"
+        model_id = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
     def _post_text(url: str, key: str, payload_dict: dict) -> dict:
         req_obj = urllib.request.Request(
             url,
@@ -609,6 +640,55 @@ async def call_openai_text(openai_keys: list[str], prompt: str, temperature: flo
     return ""
 
 
+async def call_groq_quiz(groq_keys: list[str], contents) -> tuple[str, str]:
+    groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+    candidates = [groq_model]
+    for fallback_m in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+        if fallback_m not in candidates:
+            candidates.append(fallback_m)
+    last_err = None
+    for m in candidates:
+        try:
+            return await call_openai_quiz(
+                groq_keys,
+                contents,
+                is_media=False,
+                base_url_override="https://api.groq.com/openai/v1",
+                model_override=m,
+                provider_name="Groq",
+            )
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("Không gọi được Groq API.")
+
+
+async def call_groq_text(groq_keys: list[str], prompt: str, temperature: float = 0.4) -> str:
+    groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+    candidates = [groq_model]
+    for fallback_m in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+        if fallback_m not in candidates:
+            candidates.append(fallback_m)
+    last_err = None
+    for m in candidates:
+        try:
+            txt = await call_openai_text(
+                groq_keys,
+                prompt,
+                temperature=temperature,
+                base_url_override="https://api.groq.com/openai/v1",
+                model_override=m,
+            )
+            if txt:
+                return txt
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err:
+        raise last_err
+    return ""
+
+
 def build_model_order(model_choice: str) -> list[str]:
     choice = (model_choice or "auto").strip()
     if not choice or choice == "auto":
@@ -640,7 +720,7 @@ async def call_gemini_with_retry(
                         system_instruction=SYSTEM_PROMPT,
                         response_mime_type="application/json",
                         response_schema=QUIZ_SCHEMA,
-                        temperature=0.4,
+                        temperature=0.3,
                         max_output_tokens=8192,
                         safety_settings=SAFETY_SETTINGS,
                     ),
@@ -702,10 +782,75 @@ def parse_batch(raw_text: str) -> list[dict]:
             ans_val = letter_map.get(ans_up, int(ans_up) if ans_up.isdigit() else -1)
         else:
             ans_val = int(ans_raw)
-        if len(opts) == 4 and 0 <= ans_val <= 3:
+        if len(opts) == 4 and 0 <= ans_val <= 3 and item.get("q"):
+            cleaned_opts = []
+            for o in opts:
+                s = str(o).strip()
+                if len(s) > 2 and s[0] in ("A", "B", "C", "D") and s[1] in (".", ")", ":"):
+                    s = s[2:].strip()
+                cleaned_opts.append(s)
+            if any(not o for o in cleaned_opts):
+                continue
+            item["q"] = str(item["q"]).strip()
+            item["opts"] = cleaned_opts
             item["ans"] = ans_val
+            item["exp"] = str(item.get("exp") or "").strip()
             out.append(item)
     return out
+
+
+
+async def audit_questions_with_ai(
+    questions: list[dict],
+    subject_name: str,
+    gemini_keys: list[str],
+    openai_keys: list[str],
+    model_choice: str = "auto",
+    groq_keys: list[str] | None = None,
+) -> list[dict]:
+    if not questions:
+        return questions
+    audit_prompt = (
+        f"Bạn là Hội đồng phản biện đề thi môn {subject_name}.\n"
+        "Hãy kiểm tra thật kỹ từng câu hỏi trắc nghiệm trong JSON dưới đây và SỬA LẠI NGAY nếu phát hiện bất kỳ lỗi nào sau:\n"
+        "1. SAI KIẾN THỨC CHUYÊN MÔN (ưu tiên kiểm tra theo UCP 600 là chính, hạn chế nhắc các luật phụ trừ khi câu hỏi đề cập trực tiếp; tuyệt đối không để sai số liệu/điều khoản).\n"
+        "2. LỆCH CHỈ SỐ ĐÁP ÁN (ans): Kiểm tra xem opts[ans] (0=A, 1=B, 2=C, 3=D) có khớp 100% với đáp án đúng được giải thích trong exp hay không. Nếu lệch, PHẢI sửa lại ans cho đúng.\n"
+        "3. THIẾU NGUỒN / CĂN CỨ: Đảm bảo cuối exp có ghi rõ nguồn trích từ file nào hoặc căn cứ từ điều khoản/kiến thức nào.\n"
+        "4. CÓ NHIỀU HƠN 1 ĐÁP ÁN ĐÚNG hoặc KHÔNG CÓ ĐÁP ÁN ĐÚNG: Sửa lại phương án nhiễu cho rõ ràng để chỉ có duy nhất 1 đáp án đúng.\n"
+        "Trả về ĐÚNG JSON theo schema {\"questions\": [...]} giữ nguyên các câu đã đúng và cập nhật các câu đã sửa.\n\n"
+        f"DANH SÁCH CÂU HỎI CẦN KIỂM ĐỊNH:\n{json.dumps({'questions': questions}, ensure_ascii=False)}"
+    )
+
+    for gk in gemini_keys:
+        try:
+            g_client = genai.Client(api_key=gk)
+            res, _ = await call_gemini_with_retry(g_client, audit_prompt, model_choice=model_choice)
+            raw_txt, _ = extract_response_info(res)
+            audited = parse_batch(raw_txt)
+            if audited and len(audited) >= max(1, int(len(questions) * 0.6)):
+                return audited
+        except Exception:
+            continue
+
+    if groq_keys:
+        try:
+            gq_txt, _ = await call_groq_quiz(groq_keys, audit_prompt)
+            audited = parse_batch(gq_txt)
+            if audited and len(audited) >= max(1, int(len(questions) * 0.6)):
+                return audited
+        except Exception:
+            pass
+
+    if openai_keys:
+        try:
+            oa_txt, _ = await call_openai_quiz(openai_keys, audit_prompt, is_media=False)
+            audited = parse_batch(oa_txt)
+            if audited and len(audited) >= max(1, int(len(questions) * 0.6)):
+                return audited
+        except Exception:
+            pass
+
+    return questions
 
 
 @app.post("/api/generate-quiz")
@@ -723,11 +868,12 @@ async def generate_quiz(
     custom_instruction: str = Form(""),
 ):
     gemini_keys = collect_gemini_keys(user_api_key)
+    groq_keys = collect_groq_keys()
     openai_keys = collect_openai_keys(user_openai_key)
-    if not gemini_keys and not openai_keys:
+    if not gemini_keys and not groq_keys and not openai_keys:
         raise HTTPException(
             status_code=500,
-            detail="Server chưa có GEMINI_API_KEY hoặc OPENAI_API_KEY trong mục Environment trên Render.",
+            detail="Server chưa có GEMINI_API_KEY, GROQ_API_KEY hoặc OPENAI_API_KEY trong mục Environment.",
         )
 
     if len(files) > MAX_FILES:
@@ -876,6 +1022,21 @@ async def generate_quiz(
                             break
                     continue
 
+            if not task_succeeded and groq_keys and kind != "media":
+                try:
+                    gq_txt, gq_model = await call_groq_quiz(groq_keys, contents)
+                    gq_qs = parse_batch(gq_txt)
+                    if gq_qs:
+                        if gq_model not in used_models:
+                            used_models.append(gq_model)
+                        gq_label = format_key_label(groq_keys[0], 0, "Groq", False)
+                        if gq_label not in used_keys:
+                            used_keys.append(gq_label)
+                        all_questions.extend(gq_qs)
+                        task_succeeded = True
+                except Exception as gq_err:
+                    debug_reasons.append(f"groq_err: {type(gq_err).__name__}")
+
             if not task_succeeded and openai_keys:
                 try:
                     oa_txt, oa_model = await call_openai_quiz(openai_keys, contents, is_media=(kind == "media"))
@@ -891,15 +1052,34 @@ async def generate_quiz(
                 except Exception as oa_err:
                     debug_reasons.append(f"openai_err: {type(oa_err).__name__}")
 
-            if not task_succeeded and last_gemini_err and not openai_keys:
+            if not task_succeeded and last_gemini_err and not groq_keys and not openai_keys:
                 raise last_gemini_err
 
         if not all_questions:
             reason_note = f" Chi tiết: {'; '.join(debug_reasons[:3])}" if debug_reasons else ""
             raise HTTPException(status_code=500, detail=f"AI không trả về câu hỏi hợp lệ từ tài liệu này.{reason_note}")
 
-        for i, q in enumerate(all_questions[:num_questions], start=1):
+        seen_q = set()
+        deduped = []
+        for q in all_questions:
+            key_q = q["q"].lower().strip()
+            if key_q not in seen_q:
+                seen_q.add(key_q)
+                deduped.append(q)
+
+        final_questions = deduped[:num_questions]
+        final_questions = await audit_questions_with_ai(
+            final_questions,
+            subject_name,
+            gemini_keys,
+            openai_keys,
+            model_choice=model_name,
+            groq_keys=groq_keys,
+        )
+
+        for i, q in enumerate(final_questions[:num_questions], start=1):
             q["id"] = i
+        all_questions = final_questions
 
         return {
             "total": len(all_questions[:num_questions]),
@@ -998,8 +1178,9 @@ async def explain_question(req: ExplainRequest):
     )
 
     g_keys = collect_gemini_keys(req.user_api_key)
+    gq_keys = collect_groq_keys()
     oa_keys = collect_openai_keys(req.user_openai_key)
-    if not g_keys and not oa_keys:
+    if not g_keys and not gq_keys and not oa_keys:
         raise HTTPException(status_code=500, detail="Chưa có API Key trên server.")
     try:
         answer_text = ""
@@ -1011,6 +1192,11 @@ async def explain_question(req: ExplainRequest):
                     break
             except Exception:
                 continue
+        if not answer_text and gq_keys:
+            try:
+                answer_text = await call_groq_text(gq_keys, prompt, temperature=0.4)
+            except Exception:
+                pass
         if not answer_text and oa_keys:
             answer_text = await call_openai_text(oa_keys, prompt, temperature=0.4)
         if not answer_text:
@@ -1055,8 +1241,9 @@ async def chat_tutor(req: ChatTutorRequest):
     )
 
     g_keys = collect_gemini_keys(req.user_api_key)
+    gq_keys = collect_groq_keys()
     oa_keys = collect_openai_keys(req.user_openai_key)
-    if not g_keys and not oa_keys:
+    if not g_keys and not gq_keys and not oa_keys:
         raise HTTPException(status_code=500, detail="Chưa có API Key trên server.")
     try:
         answer_text = ""
@@ -1068,6 +1255,11 @@ async def chat_tutor(req: ChatTutorRequest):
                     break
             except Exception:
                 continue
+        if not answer_text and gq_keys:
+            try:
+                answer_text = await call_groq_text(gq_keys, prompt, temperature=0.5)
+            except Exception:
+                pass
         if not answer_text and oa_keys:
             answer_text = await call_openai_text(oa_keys, prompt, temperature=0.5)
         if not answer_text:
