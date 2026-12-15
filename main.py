@@ -11,6 +11,7 @@ from docx import Document
 from pptx import Presentation
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
@@ -464,12 +465,14 @@ def parse_batch(raw_text: str) -> list[dict]:
 async def generate_quiz(
     files: list[UploadFile] = File(default=[]),
     pasted_text: str = Form(""),
+    user_api_key: str = Form(""),
     subject_id: str = Form(""),
     source_mode: str = Form("upload"),
+    selected_library_files: str = Form(""),
     num_questions: int = Form(20),
     difficulty_mode: str = Form("mixed"),
 ):
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key = user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(
             status_code=500,
@@ -502,6 +505,21 @@ async def generate_quiz(
                         status_code=400,
                         detail=f"Môn '{subject_name}' chưa có tài liệu sẵn trên server. Hãy chuyển sang 'Tự tải tài liệu lên' hoặc thêm file vào thư mục library/{subj_info['folder']} trên GitHub.",
                     )
+                if selected_library_files.strip():
+                    try:
+                        parsed_sel = json.loads(selected_library_files)
+                        if isinstance(parsed_sel, list):
+                            chosen_names = {str(x) for x in parsed_sel}
+                        else:
+                            chosen_names = {s.strip() for s in selected_library_files.split(",") if s.strip()}
+                    except Exception:
+                        chosen_names = {s.strip() for s in selected_library_files.split(",") if s.strip()}
+                    lib_paths = [p for p in lib_paths if p.name in chosen_names]
+                    if not lib_paths and source_mode == "library":
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Vui lòng tích chọn ít nhất 1 file trong danh sách tài liệu có sẵn.",
+                        )
                 for p in lib_paths:
                     process_file_bytes(p.name, p.read_bytes(), None, text_chunks, media_items)
 
@@ -614,3 +632,154 @@ async def generate_quiz(
             status_code=500,
             detail=f"Lỗi xử lý trên server ({type(e).__name__}): {err_msg}",
         )
+
+
+class ExplainRequest(BaseModel):
+    subject: str = ""
+    question: str
+    opts: list[str]
+    correct_index: int
+    user_index: int | None = None
+    exp: str = ""
+    user_followup: str = "Giải thích chi tiết tại sao đáp án đúng lại đúng và vì sao các đáp án còn lại sai."
+    user_api_key: str = ""
+
+
+@app.post("/api/explain-question")
+async def explain_question(req: ExplainRequest):
+    api_key = req.user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Server chưa có biến môi trường GEMINI_API_KEY trong mục Environment trên Render.",
+        )
+
+    letters = ["A", "B", "C", "D"]
+    opts_text = "\n".join(f"{letters[i]}. {opt}" for i, opt in enumerate(req.opts[:4]))
+    correct_letter = letters[req.correct_index] if 0 <= req.correct_index < 4 else "?"
+    user_choice = (
+        f"{letters[req.user_index]}. {req.opts[req.user_index]}"
+        if req.user_index is not None and 0 <= req.user_index < len(req.opts)
+        else "Chưa chọn"
+    )
+
+    prompt = (
+        f"Bạn là giảng viên đại học đang giải đáp thắc mắc cho sinh viên.\n"
+        f"Môn học: {req.subject or 'Tổng hợp'}\n"
+        f"Câu hỏi: {req.question}\n"
+        f"Các phương án:\n{opts_text}\n"
+        f"Đáp án đúng: {correct_letter}\n"
+        f"Sinh viên đã chọn: {user_choice}\n"
+        f"Giải thích ngắn có sẵn: {req.exp}\n\n"
+        f"Câu hỏi của sinh viên: {req.user_followup}\n\n"
+        f"Hãy trả lời rõ ràng, ngắn gọn, dễ hiểu bằng tiếng Việt (dùng gạch đầu dòng nếu cần)."
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        last_err = None
+        for attempt in range(3):
+            try:
+                res = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.4,
+                        max_output_tokens=1500,
+                        safety_settings=SAFETY_SETTINGS,
+                    ),
+                )
+                answer_text, _ = extract_response_info(res)
+                if not answer_text:
+                    raise HTTPException(status_code=500, detail="AI không trả về nội dung giải thích.")
+                return {"answer": answer_text}
+            except HTTPException:
+                raise
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                raise
+        raise last_err
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_msg = str(e)
+        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+            raise HTTPException(status_code=429, detail="API Gemini miễn phí đang chạm giới hạn 15 lượt/phút. Đợi khoảng 1 phút rồi thử lại nhé.")
+        if "503" in err_msg or "UNAVAILABLE" in err_msg:
+            raise HTTPException(status_code=503, detail="Máy chủ AI Google đang quá tải tạm thời (503). Đợi 10–15 giây rồi thử lại nhé.")
+        raise HTTPException(status_code=500, detail=f"Lỗi giải thích câu hỏi ({type(e).__name__}): {err_msg}")
+
+
+class ChatMessage(BaseModel):
+    role: str
+    text: str
+
+
+class ChatTutorRequest(BaseModel):
+    subject: str = ""
+    messages: list[ChatMessage]
+    user_api_key: str = ""
+
+
+@app.post("/api/chat-tutor")
+async def chat_tutor(req: ChatTutorRequest):
+    api_key = req.user_api_key.strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Server chưa có GEMINI_API_KEY. Bạn có thể nhập API Key riêng ở màn hình chính.",
+        )
+
+    history_lines = []
+    for m in req.messages[-12:]:
+        prefix = "Sinh viên" if m.role == "user" else "Trợ lý AI"
+        history_lines.append(f"{prefix}: {m.text}")
+    convo_text = "\n\n".join(history_lines)
+
+    prompt = (
+        f"Bạn là trợ lý học tập môn {req.subject or 'Tổng hợp'}. "
+        f"Hãy trả lời ngắn gọn, rõ ràng, dễ hiểu bằng tiếng Việt dựa trên cuộc hội thoại sau:\n\n"
+        f"{convo_text}\n\nTrợ lý AI:"
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        last_err = None
+        for attempt in range(3):
+            try:
+                res = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.5,
+                        max_output_tokens=1500,
+                        safety_settings=SAFETY_SETTINGS,
+                    ),
+                )
+                answer_text, _ = extract_response_info(res)
+                if not answer_text:
+                    raise HTTPException(status_code=500, detail="AI không trả về câu trả lời.")
+                return {"answer": answer_text}
+            except HTTPException:
+                raise
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                raise
+        raise last_err
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_msg = str(e)
+        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+            raise HTTPException(status_code=429, detail="API Gemini miễn phí đang chạm giới hạn 15 lượt/phút. Đợi khoảng 1 phút rồi thử lại.")
+        if "503" in err_msg or "UNAVAILABLE" in err_msg:
+            raise HTTPException(status_code=503, detail="Máy chủ AI Google đang quá tải tạm thời (503). Đợi 10–15 giây rồi thử lại.")
+        raise HTTPException(status_code=500, detail=f"Lỗi chat AI ({type(e).__name__}): {err_msg}")
